@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cosmic Symphony</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    overflow: hidden;
+    cursor: crosshair;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+  }
+  canvas { display: block; }
+  #ui {
+    position: fixed;
+    top: 20px;
+    left: 20px;
+    color: rgba(255,255,255,0.7);
+    font-size: 13px;
+    line-height: 1.8;
+    pointer-events: none;
+    z-index: 10;
+    text-shadow: 0 0 10px rgba(0,0,0,0.8);
+  }
+  #ui .title {
+    font-size: 22px;
+    font-weight: 300;
+    letter-spacing: 6px;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+    background: linear-gradient(90deg, #a78bfa, #f472b6, #38bdf8);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  #ui .hint { opacity: 0.5; font-size: 11px; }
+  #stats {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    color: rgba(255,255,255,0.4);
+    font-size: 11px;
+    text-align: right;
+    pointer-events: none;
+    z-index: 10;
+    font-variant-numeric: tabular-nums;
+  }
+  #mode-indicator {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.6);
+    font-size: 13px;
+    pointer-events: none;
+    z-index: 10;
+    letter-spacing: 3px;
+    text-transform: uppercase;
+    transition: opacity 0.5s;
+  }
+  .fade-out { animation: fadeOut 2s forwards; }
+  @keyframes fadeOut { to { opacity: 0; } }
+</style>
+</head>
+<body>
+<div id="ui">
+  <div class="title">Cosmic Symphony</div>
+  <div class="hint">Click to birth stars · Right-click for black holes</div>
+  <div class="hint">Drag to fling matter · Scroll to zoom</div>
+  <div class="hint">Space pause · R reset · M mute · T trails · 1-5 palettes</div>
+</div>
+<div id="stats"></div>
+<div id="mode-indicator">click anywhere to begin</div>
+<canvas id="canvas"></canvas>
+
+<script>
+// ============================================================
+//  COSMIC SYMPHONY — Optimized Interactive Gravity + Music
+// ============================================================
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+const stats = document.getElementById('stats');
+const modeIndicator = document.getElementById('mode-indicator');
+
+const CONFIG = {
+  G: 800,
+  SOFTENING: 50,
+  MAX_BODIES: 300,
+  TRAIL_LENGTH: 20,
+  BLACK_HOLE_MASS: 200,
+  MERGE_DISTANCE: 4,
+  DAMPING: 0.9997,
+  TIME_STEP: 0.016,
+  GRAVITY_CUTOFF: 800,       // ignore pairs further than this
+  STAR_FIELD_COUNT: 400,
+  MAX_MERGE_PARTICLES: 4,
+};
+
+// Color palettes
+const PALETTES = [
+  ['#a78bfa','#f472b6','#38bdf8','#34d399','#fbbf24','#f87171','#c084fc','#22d3ee'],
+  ['#ff6b35','#ff9f1c','#ffbf69','#f7567c','#fffcf2','#e63946','#ffba08','#ff5400'],
+  ['#0077b6','#00b4d8','#90e0ef','#caf0f8','#48cae4','#023e8a','#0096c7','#ade8f4'],
+  ['#2de1c2','#6fffe9','#5c95ff','#bc6ff1','#ffd166','#06d6a0','#118ab2','#ef476f'],
+  ['#ffffff','#e0e0e0','#bdbdbd','#9e9e9e','#f5f5f5','#cccccc','#b0b0b0','#d4d4d4'],
+];
+let paletteIndex = 0;
+let palette = PALETTES[0];
+
+let W, H;
+let bodies = [];
+let starField = [];
+let camera = { x: 0, y: 0, zoom: 1 };
+let mouse = { x: 0, y: 0, down: false, startX: 0, startY: 0, button: 0 };
+let paused = false;
+let muted = false;
+let showTrails = true;
+let audioStarted = false;
+let frameCount = 0;
+let totalMerges = 0;
+
+// --- Sprite Cache (pre-render glows once) ---
+const spriteCache = new Map();
+
+function getSprite(color, radius, isBlackHole) {
+  const key = `${color}_${Math.round(radius * 2)}_${isBlackHole}`;
+  if (spriteCache.has(key)) return spriteCache.get(key);
+
+  const size = isBlackHole ? Math.ceil(radius * 10) : Math.ceil(radius * 8);
+  const s = Math.max(4, size * 2);
+  const off = document.createElement('canvas');
+  off.width = s;
+  off.height = s;
+  const c = off.getContext('2d');
+  const cx = s / 2, cy = s / 2;
+
+  if (isBlackHole) {
+    const g = c.createRadialGradient(cx, cy, 0, cx, cy, s / 2);
+    g.addColorStop(0, 'rgba(0,0,0,1)');
+    g.addColorStop(0.2, 'rgba(20,0,40,0.8)');
+    g.addColorStop(0.4, 'rgba(120,40,200,0.25)');
+    g.addColorStop(0.7, 'rgba(100,50,200,0.08)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    c.beginPath();
+    c.arc(cx, cy, s / 2, 0, Math.PI * 2);
+    c.fillStyle = g;
+    c.fill();
+    // Ring
+    c.beginPath();
+    c.arc(cx, cy, radius * 2, 0, Math.PI * 2);
+    c.strokeStyle = 'rgba(160,80,255,0.3)';
+    c.lineWidth = 1;
+    c.stroke();
+  } else {
+    const rgb = hexToRgb(color);
+    const gs = Math.ceil(radius * 4);
+    const g = c.createRadialGradient(cx, cy, 0, cx, cy, gs);
+    g.addColorStop(0, `rgba(255,255,255,0.9)`);
+    g.addColorStop(0.15, `rgba(${rgb.r},${rgb.g},${rgb.b},0.7)`);
+    g.addColorStop(0.4, `rgba(${rgb.r},${rgb.g},${rgb.b},0.15)`);
+    g.addColorStop(1, `rgba(${rgb.r},${rgb.g},${rgb.b},0)`);
+    c.beginPath();
+    c.arc(cx, cy, gs, 0, Math.PI * 2);
+    c.fillStyle = g;
+    c.fill();
+  }
+
+  const sprite = { canvas: off, size: s };
+  spriteCache.set(key, sprite);
+  // Limit cache size
+  if (spriteCache.size > 200) {
+    const first = spriteCache.keys().next().value;
+    spriteCache.delete(first);
+  }
+  return sprite;
+}
+
+// --- Audio Engine ---
+let audioCtx, masterGain, reverbNode, compressor;
+
+const SCALE = [0, 2, 4, 7, 9]; // pentatonic
+const BASE_FREQ = 110;
+
+function initAudio() {
+  if (audioStarted) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  compressor = audioCtx.createDynamicsCompressor();
+  compressor.threshold.value = -24;
+  compressor.ratio.value = 12;
+  compressor.connect(audioCtx.destination);
+
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.3;
+  masterGain.connect(compressor);
+
+  // Simple reverb
+  const conv = audioCtx.createConvolver();
+  const rate = audioCtx.sampleRate;
+  const len = rate * 2;
+  const buf = audioCtx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.5);
+  }
+  conv.buffer = buf;
+  conv.connect(masterGain);
+  reverbNode = conv;
+  audioStarted = true;
+}
+
+function massToFreq(mass) {
+  const octave = Math.max(0, 4 - Math.floor(Math.log2(mass + 1)));
+  const noteIdx = Math.floor(Math.abs(mass * 7.3)) % SCALE.length;
+  return BASE_FREQ * Math.pow(2, (SCALE[noteIdx] + octave * 12) / 12);
+}
+
+function playNote(freq, dur, vol, pan) {
+  if (!audioStarted || muted) return;
+  const t = audioCtx.currentTime;
+  const o1 = audioCtx.createOscillator();
+  const o2 = audioCtx.createOscillator();
+  o1.type = 'sine'; o2.type = 'triangle';
+  o1.frequency.value = freq;
+  o2.frequency.value = freq * 1.002;
+  const env = audioCtx.createGain();
+  env.gain.setValueAtTime(0, t);
+  env.gain.linearRampToValueAtTime(vol * 0.12, t + 0.04);
+  env.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  const p = audioCtx.createStereoPanner();
+  p.pan.value = Math.max(-1, Math.min(1, pan));
+  o1.connect(env); o2.connect(env);
+  env.connect(p);
+  p.connect(reverbNode);
+  o1.start(t); o2.start(t);
+  o1.stop(t + dur); o2.stop(t + dur);
+}
+
+function playMerge(mass, screenX) {
+  if (!audioStarted || muted) return;
+  const t = audioCtx.currentTime;
+  const freq = massToFreq(mass);
+  const o = audioCtx.createOscillator();
+  o.type = 'sine'; o.frequency.value = freq;
+  const env = audioCtx.createGain();
+  env.gain.setValueAtTime(Math.min(0.15, mass / 120), t);
+  env.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+  const p = audioCtx.createStereoPanner();
+  p.pan.value = Math.max(-1, Math.min(1, (screenX - W / 2) / (W / 2)));
+  o.connect(env); env.connect(p); p.connect(reverbNode);
+  o.start(t); o.stop(t + 1.2);
+}
+
+function startDrone() {
+  if (!audioStarted || muted) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator();
+  o.type = 'sine'; o.frequency.value = 55;
+  const lfo = audioCtx.createOscillator();
+  lfo.type = 'sine'; lfo.frequency.value = 0.08;
+  const lg = audioCtx.createGain(); lg.gain.value = 2;
+  lfo.connect(lg); lg.connect(o.frequency);
+  const env = audioCtx.createGain(); env.gain.value = 0.035;
+  o.connect(env); env.connect(reverbNode);
+  o.start(t); lfo.start(t);
+  o.stop(t + 30); lfo.stop(t + 30);
+  setTimeout(startDrone, 28000);
+}
+
+// --- Star Field ---
+function initStarField() {
+  starField = new Float32Array(CONFIG.STAR_FIELD_COUNT * 4); // x, y, brightness, size
+  for (let i = 0; i < CONFIG.STAR_FIELD_COUNT; i++) {
+    const j = i * 4;
+    starField[j] = Math.random() * 4000 - 2000;
+    starField[j + 1] = Math.random() * 4000 - 2000;
+    starField[j + 2] = Math.random();          // brightness
+    starField[j + 3] = Math.random() * 1.2 + 0.3; // size
+  }
+}
+
+// --- Bodies stored as parallel arrays for cache-friendly access ---
+const MAX = CONFIG.MAX_BODIES;
+const bx = new Float64Array(MAX);
+const by = new Float64Array(MAX);
+const bvx = new Float64Array(MAX);
+const bvy = new Float64Array(MAX);
+const bmass = new Float64Array(MAX);
+const bradius = new Float32Array(MAX);
+const bage = new Float32Array(MAX);
+const bLastSound = new Float32Array(MAX);
+const bAlive = new Uint8Array(MAX);
+const bIsBlackHole = new Uint8Array(MAX);
+const bColorIdx = new Uint8Array(MAX); // index into palette
+// Trails: ring buffer per body
+const TLEN = CONFIG.TRAIL_LENGTH;
+const trailX = new Float32Array(MAX * TLEN);
+const trailY = new Float32Array(MAX * TLEN);
+const trailHead = new Uint8Array(MAX);
+const trailCount = new Uint8Array(MAX);
+let bodyCount = 0;
+
+function addBody(x, y, vx, vy, mass, isBlackHole) {
+  if (bodyCount >= MAX) return -1;
+  const i = bodyCount++;
+  bx[i] = x; by[i] = y;
+  bvx[i] = vx; bvy[i] = vy;
+  bmass[i] = mass;
+  bradius[i] = isBlackHole ? Math.cbrt(mass) * 1.2 : Math.sqrt(mass) * 1.5;
+  bage[i] = 0; bLastSound[i] = 0;
+  bAlive[i] = 1;
+  bIsBlackHole[i] = isBlackHole ? 1 : 0;
+  bColorIdx[i] = Math.floor(Math.random() * palette.length);
+  trailHead[i] = 0; trailCount[i] = 0;
+  return i;
+}
+
+function removeDeadBodies() {
+  let write = 0;
+  for (let read = 0; read < bodyCount; read++) {
+    if (!bAlive[read]) continue;
+    if (write !== read) {
+      bx[write] = bx[read]; by[write] = by[read];
+      bvx[write] = bvx[read]; bvy[write] = bvy[read];
+      bmass[write] = bmass[read]; bradius[write] = bradius[read];
+      bage[write] = bage[read]; bLastSound[write] = bLastSound[read];
+      bAlive[write] = 1;
+      bIsBlackHole[write] = bIsBlackHole[read];
+      bColorIdx[write] = bColorIdx[read];
+      // Copy trail
+      const rOff = read * TLEN, wOff = write * TLEN;
+      for (let t = 0; t < TLEN; t++) {
+        trailX[wOff + t] = trailX[rOff + t];
+        trailY[wOff + t] = trailY[rOff + t];
+      }
+      trailHead[write] = trailHead[read];
+      trailCount[write] = trailCount[read];
+    }
+    write++;
+  }
+  bodyCount = write;
+}
+
+// --- Physics (optimized) ---
+const cutoffSq = CONFIG.GRAVITY_CUTOFF * CONFIG.GRAVITY_CUTOFF;
+
+function applyGravity(dt) {
+  const G = CONFIG.G, soft = CONFIG.SOFTENING, mergeD = CONFIG.MERGE_DISTANCE;
+  for (let i = 0; i < bodyCount; i++) {
+    if (!bAlive[i]) continue;
+    const xi = bx[i], yi = by[i], mi = bmass[i], ri = bradius[i];
+    for (let j = i + 1; j < bodyCount; j++) {
+      if (!bAlive[j]) continue;
+      const dx = bx[j] - xi;
+      const dy = by[j] - yi;
+      const distSq = dx * dx + dy * dy;
+
+      // Skip distant pairs
+      if (distSq > cutoffSq) continue;
+
+      const distSqSoft = distSq + soft;
+      const dist = Math.sqrt(distSqSoft);
+      const force = G * mi * bmass[j] / distSqSoft;
+      const fx = force * dx / dist;
+      const fy = force * dy / dist;
+
+      bvx[i] += fx / mi * dt;
+      bvy[i] += fy / mi * dt;
+      bvx[j] -= fx / bmass[j] * dt;
+      bvy[j] -= fy / bmass[j] * dt;
+
+      // Merge check
+      const mergeR = (ri + bradius[j]) * mergeD;
+      if (distSq < mergeR * mergeR) {
+        mergeBodies(i, j);
+      }
+    }
+  }
+}
+
+function mergeBodies(a, b) {
+  const [big, small] = bmass[a] >= bmass[b] ? [a, b] : [b, a];
+  const totalMass = bmass[big] + bmass[small];
+
+  bvx[big] = (bvx[big] * bmass[big] + bvx[small] * bmass[small]) / totalMass;
+  bvy[big] = (bvy[big] * bmass[big] + bvy[small] * bmass[small]) / totalMass;
+  bx[big] = (bx[big] * bmass[big] + bx[small] * bmass[small]) / totalMass;
+  by[big] = (by[big] * bmass[big] + by[small] * bmass[small]) / totalMass;
+
+  bmass[big] = totalMass;
+  const wasBH = bIsBlackHole[big];
+  if (totalMass > 80) bIsBlackHole[big] = 1;
+  bradius[big] = bIsBlackHole[big] ? Math.cbrt(totalMass) * 1.2 : Math.sqrt(totalMass) * 1.5;
+
+  if (!wasBH && bIsBlackHole[big]) showModeMessage('BLACK HOLE FORMED');
+
+  bAlive[small] = 0;
+  totalMerges++;
+
+  const screenX = (bx[big] - camera.x) * camera.zoom + W / 2;
+  playMerge(totalMass, screenX);
+
+  // Fewer merge particles
+  const count = Math.min(CONFIG.MAX_MERGE_PARTICLES, Math.floor(bmass[small]));
+  for (let k = 0; k < count; k++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = 2 + Math.random() * 4;
+    addBody(
+      bx[small] + Math.cos(angle) * 5,
+      by[small] + Math.sin(angle) * 5,
+      bvx[small] + Math.cos(angle) * spd,
+      bvy[small] + Math.sin(angle) * spd,
+      1, false
+    );
+  }
+}
+
+// --- Rendering ---
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+
+function drawStarField() {
+  ctx.fillStyle = '#fff';
+  const ox = camera.x * 0.1, oy = camera.y * 0.1, z = camera.zoom;
+  for (let i = 0; i < CONFIG.STAR_FIELD_COUNT; i++) {
+    const j = i * 4;
+    let sx = (starField[j] - ox) * z + W / 2;
+    let sy = (starField[j + 1] - oy) * z + H / 2;
+    sx = ((sx % W) + W) % W;
+    sy = ((sy % H) + H) % H;
+    const a = starField[j + 2] * (0.4 + 0.6 * Math.abs(Math.sin(frameCount * 0.01 + i)));
+    ctx.globalAlpha = a;
+    ctx.fillRect(sx, sy, starField[j + 3] * z, starField[j + 3] * z);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function render() {
+  // Full clear
+  ctx.fillStyle = '#000008';
+  ctx.fillRect(0, 0, W, H);
+
+  drawStarField();
+
+  const z = camera.zoom, cx = camera.x, cy = camera.y;
+  const hw = W / 2, hh = H / 2;
+
+  for (let i = 0; i < bodyCount; i++) {
+    if (!bAlive[i]) continue;
+
+    const sx = (bx[i] - cx) * z + hw;
+    const sy = (by[i] - cy) * z + hh;
+
+    // Cull off-screen
+    if (sx < -80 || sx > W + 80 || sy < -80 || sy > H + 80) continue;
+
+    // Draw trail
+    if (showTrails && trailCount[i] > 1) {
+      const off = i * TLEN;
+      const count = trailCount[i];
+      const head = trailHead[i];
+      ctx.beginPath();
+      let first = true;
+      for (let t = 0; t < count; t++) {
+        const idx = off + ((head - count + t + TLEN) % TLEN);
+        const tx = (trailX[idx] - cx) * z + hw;
+        const ty = (trailY[idx] - cy) * z + hh;
+        if (first) { ctx.moveTo(tx, ty); first = false; }
+        else ctx.lineTo(tx, ty);
+      }
+      ctx.lineTo(sx, sy);
+      const col = bIsBlackHole[i] ? 'rgba(120,60,220,0.2)' : palette[bColorIdx[i] % palette.length] + '40';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(0.5, bradius[i] * z * 0.3);
+      ctx.stroke();
+    }
+
+    // Draw body using cached sprite
+    const color = bIsBlackHole[i] ? '#8040cc' : palette[bColorIdx[i] % palette.length];
+    const sprite = getSprite(color, bradius[i] * z, bIsBlackHole[i]);
+    ctx.drawImage(sprite.canvas, sx - sprite.size / 2, sy - sprite.size / 2);
+  }
+
+  // Drag line
+  if (mouse.down) {
+    const msx = (mouse.startX - cx) * z + hw;
+    const msy = (mouse.startY - cy) * z + hh;
+    ctx.beginPath();
+    ctx.moveTo(msx, msy);
+    ctx.lineTo(mouse.x, mouse.y);
+    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Stats (update every 15 frames)
+  if (frameCount % 15 === 0) {
+    let bh = 0, tm = 0;
+    for (let i = 0; i < bodyCount; i++) {
+      if (bAlive[i]) { tm += bmass[i]; if (bIsBlackHole[i]) bh++; }
+    }
+    stats.textContent = `bodies: ${bodyCount} | black holes: ${bh} | mass: ${tm.toFixed(0)} | merges: ${totalMerges} | zoom: ${z.toFixed(1)}x | ${muted ? 'muted' : 'audio on'}`;
+  }
+}
+
+// --- Update ---
+function update() {
+  if (paused) return;
+  const dt = CONFIG.TIME_STEP;
+  applyGravity(dt);
+
+  for (let i = 0; i < bodyCount; i++) {
+    if (!bAlive[i]) continue;
+    bx[i] += bvx[i] * dt;
+    by[i] += bvy[i] * dt;
+    bvx[i] *= CONFIG.DAMPING;
+    bvy[i] *= CONFIG.DAMPING;
+    bage[i] += dt;
+
+    // Trail ring buffer
+    if (showTrails && frameCount % 2 === 0) {
+      const off = i * TLEN;
+      const h = trailHead[i];
+      trailX[off + h] = bx[i];
+      trailY[off + h] = by[i];
+      trailHead[i] = (h + 1) % TLEN;
+      if (trailCount[i] < TLEN) trailCount[i]++;
+    }
+
+    // Ambient sound (very rare)
+    const spd = bvx[i] * bvx[i] + bvy[i] * bvy[i];
+    if (spd > 25 && bage[i] - bLastSound[i] > 3 && Math.random() < 0.005) {
+      const screenX = (bx[i] - camera.x) * camera.zoom + W / 2;
+      playNote(massToFreq(bmass[i]), 1.2, Math.min(0.6, Math.sqrt(spd) / 50), (screenX - W / 2) / (W / 2));
+      bLastSound[i] = bage[i];
+    }
+  }
+
+  // Compact dead bodies every 60 frames
+  if (frameCount % 60 === 0) removeDeadBodies();
+}
+
+function loop() {
+  update();
+  render();
+  frameCount++;
+  requestAnimationFrame(loop);
+}
+
+// --- Input ---
+function screenToWorld(sx, sy) {
+  return {
+    x: (sx - W / 2) / camera.zoom + camera.x,
+    y: (sy - H / 2) / camera.zoom + camera.y,
+  };
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  initAudio();
+  if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+    mouse.panning = true;
+    mouse.panX = e.clientX; mouse.panY = e.clientY;
+    return;
+  }
+  const w = screenToWorld(e.clientX, e.clientY);
+  mouse.down = true;
+  mouse.startX = w.x; mouse.startY = w.y;
+  mouse.button = e.button;
+  e.preventDefault();
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  mouse.x = e.clientX; mouse.y = e.clientY;
+  if (mouse.panning) {
+    camera.x -= (e.clientX - mouse.panX) / camera.zoom;
+    camera.y -= (e.clientY - mouse.panY) / camera.zoom;
+    mouse.panX = e.clientX; mouse.panY = e.clientY;
+  }
+});
+
+canvas.addEventListener('mouseup', (e) => {
+  if (mouse.panning) { mouse.panning = false; return; }
+  if (!mouse.down) return;
+  mouse.down = false;
+
+  const w = screenToWorld(e.clientX, e.clientY);
+  const dx = mouse.startX - w.x, dy = mouse.startY - w.y;
+  const isBlack = e.button === 2;
+  const mass = isBlack ? CONFIG.BLACK_HOLE_MASS : 2 + Math.random() * 10;
+
+  const idx = addBody(mouse.startX, mouse.startY, dx * 0.15, dy * 0.15, mass, isBlack);
+  if (idx >= 0) {
+    playNote(massToFreq(mass), 0.8, 0.5, (e.clientX - W / 2) / (W / 2));
+    if (bodyCount === 1) {
+      modeIndicator.classList.add('fade-out');
+      setTimeout(startDrone, 1000);
+    }
+  }
+});
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+canvas.addEventListener('wheel', (e) => {
+  const f = e.deltaY > 0 ? 0.9 : 1.1;
+  const nz = Math.max(0.1, Math.min(8, camera.zoom * f));
+  const w = screenToWorld(e.clientX, e.clientY);
+  camera.zoom = nz;
+  camera.x = w.x - (e.clientX - W / 2) / camera.zoom;
+  camera.y = w.y - (e.clientY - H / 2) / camera.zoom;
+}, { passive: true });
+
+// Touch
+canvas.addEventListener('touchstart', (e) => {
+  initAudio();
+  const t = e.touches[0];
+  const w = screenToWorld(t.clientX, t.clientY);
+  mouse.down = true; mouse.startX = w.x; mouse.startY = w.y;
+  mouse.x = t.clientX; mouse.y = t.clientY;
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchmove', (e) => {
+  const t = e.touches[0]; mouse.x = t.clientX; mouse.y = t.clientY;
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchend', (e) => {
+  if (!mouse.down) return;
+  mouse.down = false;
+  const w = screenToWorld(mouse.x, mouse.y);
+  const dx = mouse.startX - w.x, dy = mouse.startY - w.y;
+  const mass = 2 + Math.random() * 10;
+  const idx = addBody(mouse.startX, mouse.startY, dx * 0.15, dy * 0.15, mass, false);
+  if (idx >= 0) {
+    playNote(massToFreq(mass), 0.8, 0.5, (mouse.x - W / 2) / (W / 2));
+    if (bodyCount === 1) { modeIndicator.classList.add('fade-out'); setTimeout(startDrone, 1000); }
+  }
+  e.preventDefault();
+}, { passive: false });
+
+// Keyboard
+document.addEventListener('keydown', (e) => {
+  switch (e.key.toLowerCase()) {
+    case ' ':
+      paused = !paused;
+      showModeMessage(paused ? 'PAUSED' : 'RESUMED');
+      e.preventDefault(); break;
+    case 'r':
+      bodyCount = 0; totalMerges = 0; spriteCache.clear();
+      camera = { x: 0, y: 0, zoom: 1 };
+      showModeMessage('RESET');
+      seedUniverse(); break;
+    case 'm':
+      muted = !muted;
+      if (masterGain) masterGain.gain.value = muted ? 0 : 0.3;
+      showModeMessage(muted ? 'MUTED' : 'AUDIO ON'); break;
+    case 't':
+      showTrails = !showTrails;
+      if (!showTrails) { trailCount.fill(0); trailHead.fill(0); }
+      showModeMessage(showTrails ? 'TRAILS ON' : 'TRAILS OFF'); break;
+    case '1': case '2': case '3': case '4': case '5':
+      paletteIndex = parseInt(e.key) - 1;
+      palette = PALETTES[paletteIndex];
+      spriteCache.clear();
+      const names = ['NEBULA','FIRE','OCEAN','AURORA','MONO'];
+      showModeMessage(names[paletteIndex]); break;
+  }
+});
+
+// --- Utility ---
+function hexToRgb(hex) {
+  const r = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+  return r ? { r: parseInt(r[1],16), g: parseInt(r[2],16), b: parseInt(r[3],16) } : { r:255, g:255, b:255 };
+}
+
+function showModeMessage(text) {
+  modeIndicator.textContent = text;
+  modeIndicator.classList.remove('fade-out');
+  modeIndicator.style.opacity = 1;
+  setTimeout(() => modeIndicator.classList.add('fade-out'), 1500);
+}
+
+// --- Seed ---
+function seedUniverse() {
+  const count = 15;
+  for (let i = 0; i < count; i++) {
+    const angle = (i / count) * Math.PI * 2;
+    const r = 80 + Math.random() * 150;
+    const oSpeed = Math.sqrt(CONFIG.G * 25 / r) * 0.3;
+    addBody(
+      Math.cos(angle) * r, Math.sin(angle) * r,
+      -Math.sin(angle) * oSpeed + (Math.random() - 0.5) * 1.5,
+      Math.cos(angle) * oSpeed + (Math.random() - 0.5) * 1.5,
+      2 + Math.random() * 6, false
+    );
+  }
+  addBody(0, 0, 0, 0, 30, false); // central star
+}
+
+// --- Init ---
+window.addEventListener('resize', resize);
+resize();
+initStarField();
+seedUniverse();
+loop();
+</script>
+</body>
+</html>
